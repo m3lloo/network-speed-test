@@ -1,15 +1,26 @@
 export type Phase = "idle" | "ping" | "download" | "upload";
 export type Target = "internet" | "server";
+export type Mode = "full" | "download" | "upload" | "ping";
 
+/** Measurements are optional: a download-only run has no upload figure, and so on. */
 export interface Result {
   id: number;
   at: string;
-  ping: number;
-  jitter: number;
-  download: number;
-  upload: number;
-  dlLatency: number;
-  ulLatency: number;
+  target: Target;
+  mode: Mode;
+  ping?: number;
+  jitter?: number;
+  loss?: number; // % of latency probes that got no answer
+  download?: number;
+  upload?: number;
+  dlLatency?: number;
+  ulLatency?: number;
+}
+
+export interface RunOpts {
+  seconds: number;
+  /** 0 = automatic: start modestly and add streams when the line is fast. */
+  streams: number;
 }
 
 export interface Meta {
@@ -78,29 +89,46 @@ export async function fetchMeta(): Promise<Meta | null> {
 
 export async function measurePing(signal: AbortSignal, target: Target = "internet", samples = 12) {
   const times: number[] = [];
+  let lost = 0;
   for (let i = 0; i <= samples; i++) {
+    // Each probe gets its own 2 s timeout so a dead line shows up as loss instead of hanging.
+    const probe = new AbortController();
+    const onAbort = () => probe.abort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => probe.abort(), 2000);
     const t0 = now();
-    await fetch(urls(target).ping(), { cache: "no-store", signal });
-    times.push(now() - t0);
+    try {
+      await fetch(urls(target).ping(), { cache: "no-store", signal: probe.signal });
+      if (i > 0) times.push(now() - t0); // the first request includes connection setup
+    } catch {
+      if (signal.aborted) throw abortError();
+      if (i > 0) lost++;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    }
   }
-  times.shift(); // first request includes connection setup
+  if (!times.length) throw new Error("unreachable");
   const ping = Math.min(...times) * 0.5 + median(times) * 0.5;
-  const jitter = times.slice(1).reduce((s, t, i) => s + Math.abs(t - times[i]), 0) / (times.length - 1);
-  return { ping, jitter };
+  const jitter = times.length > 1 ? times.slice(1).reduce((s, t, i) => s + Math.abs(t - times[i]), 0) / (times.length - 1) : 0;
+  return { ping, jitter, loss: (lost / samples) * 100 };
 }
 
 const WARMUP_MS = 1000;
 
 /**
- * Runs `streams` parallel loops for `seconds`, reporting live Mbps from a shared byte counter.
+ * Runs parallel workers for `seconds`, reporting live Mbps from a shared byte counter.
  * The first second is ramp-up and is left out of the result. While it runs, the latency of a
  * separate small request is sampled, which is the latency you feel while the line is busy.
+ * With `auto`, extra workers are added after the ramp-up when the line turns out to be fast,
+ * so a gigabit connection is actually saturated.
  */
 async function timedRun(
   userSignal: AbortSignal,
   target: Target,
   seconds: number,
   streams: number,
+  auto: boolean,
   onSpeed: (mbps: number) => void,
   makeWorker: (ctrl: AbortController, add: (bytes: number) => void, index: number) => Promise<void>
 ): Promise<{ speed: number; latency: number }> {
@@ -118,6 +146,17 @@ async function timedRun(
   }, WARMUP_MS);
   const timeout = setTimeout(stop, seconds * 1000);
 
+  const workers: Promise<void>[] = [];
+  const spawn = () => void workers.push(makeWorker(ctrl, add, workers.length).catch(() => {}));
+  for (let i = 0; i < streams; i++) spawn();
+  const scale = auto
+    ? setTimeout(() => {
+        const rate = mbps(bytes, now() - start);
+        const extra = rate > 800 ? 10 : rate > 300 ? 6 : rate > 100 ? 2 : 0;
+        for (let i = 0; i < extra; i++) spawn();
+      }, WARMUP_MS + 800)
+    : undefined;
+
   const loaded: number[] = [];
   const pinger = (async () => {
     await sleep(WARMUP_MS, ctrl.signal).catch(() => {});
@@ -134,14 +173,16 @@ async function timedRun(
   })();
 
   try {
-    await Promise.all([
-      ...Array.from({ length: streams }, (_, i) => makeWorker(ctrl, add, i).catch(() => {})),
-      pinger,
-    ]);
+    await new Promise<void>((resolve) => {
+      if (ctrl.signal.aborted) resolve();
+      else ctrl.signal.addEventListener("abort", () => resolve(), { once: true });
+    });
+    await Promise.all([...workers, pinger]);
   } finally {
     clearInterval(ticker);
     clearTimeout(warm);
     clearTimeout(timeout);
+    clearTimeout(scale);
     userSignal.removeEventListener("abort", stop);
   }
   if (userSignal.aborted) throw abortError();
@@ -150,14 +191,8 @@ async function timedRun(
   return { speed, latency: median(loaded) };
 }
 
-export function measureDownload(
-  signal: AbortSignal,
-  onSpeed: (v: number) => void,
-  target: Target = "internet",
-  seconds = 10,
-  streams = 6
-) {
-  return timedRun(signal, target, seconds, streams, onSpeed, async (ctrl, add) => {
+export function measureDownload(signal: AbortSignal, onSpeed: (v: number) => void, target: Target, opts: RunOpts) {
+  return timedRun(signal, target, opts.seconds, opts.streams || 6, opts.streams === 0, onSpeed, async (ctrl, add) => {
     while (!ctrl.signal.aborted) {
       const res = await fetch(urls(target).down(), { cache: "no-store", signal: ctrl.signal });
       const reader = res.body!.getReader();
@@ -170,18 +205,12 @@ export function measureDownload(
   });
 }
 
-export function measureUpload(
-  signal: AbortSignal,
-  onSpeed: (v: number) => void,
-  target: Target = "internet",
-  seconds = 10,
-  streams = 4
-) {
+export function measureUpload(signal: AbortSignal, onSpeed: (v: number) => void, target: Target, opts: RunOpts) {
   const piece = new Uint8Array(65536);
   crypto.getRandomValues(piece);
   const blob = new Blob(Array.from({ length: 128 }, () => piece)); // 8 MB payload
 
-  return timedRun(signal, target, seconds, streams, onSpeed, async (ctrl, add) => {
+  return timedRun(signal, target, opts.seconds, opts.streams || 4, opts.streams === 0, onSpeed, async (ctrl, add) => {
     while (!ctrl.signal.aborted) {
       await new Promise<void>((resolve) => {
         const xhr = new XMLHttpRequest();
