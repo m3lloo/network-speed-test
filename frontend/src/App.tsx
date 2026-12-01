@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { measureDownload, measurePing, measureUpload, sleep, Phase, Result, Target } from "./speedtest";
+import { fetchMeta, measureDownload, measurePing, measureUpload, sleep, Meta, Phase, Result, Target } from "./speedtest";
 
 const PHASE_LABEL: Record<Phase, string> = {
   idle: "Ready",
@@ -46,19 +46,23 @@ function Trace({ data }: { data: Sample[] }) {
   );
 }
 
+const ms = (v: number | undefined, d = 0) => (v != null ? `${v.toFixed(d)} ms` : "--");
+const mb = (v: number | undefined) => (v != null ? `${v.toFixed(1)} Mbps` : "--");
+
 export default function App() {
   const [phase, setPhase] = useState<Phase>("idle");
   const [live, setLive] = useState(0);
   const [current, setCurrent] = useState<Partial<Result>>({});
   const [history, setHistory] = useState<Result[]>([]);
   const [running, setRunning] = useState(false);
-  const [loop, setLoop] = useState(true);
+  const [loop, setLoop] = useState(false);
   const [gap, setGap] = useState(5);
   const [maxRuns, setMaxRuns] = useState(0);
   const [runCount, setRunCount] = useState(0);
   const [wait, setWait] = useState(0);
   const [error, setError] = useState("");
   const [target, setTarget] = useState<Target>("internet");
+  const [meta, setMeta] = useState<Meta | null>(null);
   const [trace, setTrace] = useState<Sample[]>([]);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -66,36 +70,48 @@ export default function App() {
   const gapRef = useRef(gap);
   const maxRef = useRef(maxRuns);
   const targetRef = useRef(target);
-  useEffect(() => void (targetRef.current = target), [target]);
   useEffect(() => void (loopRef.current = loop), [loop]);
   useEffect(() => void (gapRef.current = gap), [gap]);
   useEffect(() => void (maxRef.current = maxRuns), [maxRuns]);
+  useEffect(() => void (targetRef.current = target), [target]);
   useEffect(() => () => abortRef.current?.abort(), []);
   useEffect(() => {
     if (live > 0 && (phase === "download" || phase === "upload")) setTrace((t) => [...t, { p: phase, v: live }]);
   }, [live, phase]);
+  useEffect(() => {
+    let alive = true;
+    setMeta(null);
+    if (target === "internet") fetchMeta().then((m) => alive && setMeta(m));
+    return () => {
+      alive = false;
+    };
+  }, [target]);
 
   async function runOnce(signal: AbortSignal): Promise<Result> {
+    const t = targetRef.current;
     setCurrent({});
     setTrace([]);
     setPhase("ping");
     setLive(0);
-    const { ping, jitter } = await measurePing(signal, targetRef.current);
+    const { ping, jitter } = await measurePing(signal, t);
     setCurrent({ ping, jitter });
     setPhase("download");
-    const download = await measureDownload(signal, setLive, targetRef.current);
-    setCurrent({ ping, jitter, download });
+    const down = await measureDownload(signal, setLive, t);
+    setCurrent({ ping, jitter, download: down.speed, dlLatency: down.latency });
     setPhase("upload");
-    const upload = await measureUpload(signal, setLive, targetRef.current);
-    setCurrent({ ping, jitter, download, upload });
-    return {
+    const up = await measureUpload(signal, setLive, t);
+    const result = {
       id: Date.now(),
       at: new Date().toLocaleTimeString([], { hour12: false, timeZoneName: "short" }),
       ping,
       jitter,
-      download,
-      upload,
+      download: down.speed,
+      upload: up.speed,
+      dlLatency: down.latency,
+      ulLatency: up.latency,
     };
+    setCurrent(result);
+    return result;
   }
 
   async function start() {
@@ -121,9 +137,11 @@ export default function App() {
       } while (loopRef.current);
     } catch (e) {
       if (!(e instanceof DOMException && e.name === "AbortError")) {
-        setError(targetRef.current === "internet"
-          ? "The test could not reach the internet test server. Check your connection."
-          : "The test could not reach the server. Check that the Flask backend is running.");
+        setError(
+          targetRef.current === "internet"
+            ? "The test could not reach the internet test server. Check your connection."
+            : "The test could not reach the server. Check that the Flask backend is running."
+        );
       }
     } finally {
       setRunning(false);
@@ -139,13 +157,14 @@ export default function App() {
 
   const readout = phase === "ping" ? "…" : live.toFixed(1);
   const unit = phase === "ping" ? "" : "Mbps";
+  const waiting = running && phase === "idle";
 
   return (
     <>
       <header className="bar">
         <div className="container bar-in">
           <h1>Test my Net</h1>
-          <p>Measures the connection between this device and the server running this app.</p>
+          <p>Measures your internet connection: ping, download and upload.</p>
         </div>
       </header>
 
@@ -160,28 +179,49 @@ export default function App() {
               </span>
             )}
           </div>
-          <div className={`readout ${phase}`}>
-            <span className="num">{phase === "idle" ? "--" : readout}</span>
-            <span className="unit">{unit}</span>
-          </div>
+
+          {!running ? (
+            <div className="go-wrap">
+              <button className="go-btn" onClick={start}>
+                {history.length ? "Again" : "Go"}
+              </button>
+              {history.length > 0 && (
+                <p className="last">
+                  Last result: <b className="down">{mb(current.download)}</b> down, <b className="up">{mb(current.upload)}</b> up
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className={`readout ${phase}`}>
+              <span className="num">{waiting ? "--" : readout}</span>
+              <span className="unit">{unit}</span>
+              <button className="btn stop" onClick={stop}>Stop test</button>
+            </div>
+          )}
           <div className="track"><div className={`bar-fill ${phase}`} /></div>
           <Trace data={trace} />
 
           <dl className="stats">
-            <div><dt>Ping</dt><dd>{current.ping != null ? `${current.ping.toFixed(0)} ms` : "--"}</dd></div>
-            <div><dt>Jitter</dt><dd>{current.jitter != null ? `${current.jitter.toFixed(1)} ms` : "--"}</dd></div>
-            <div className="down"><dt>Download</dt><dd>{current.download != null ? `${current.download.toFixed(1)} Mbps` : "--"}</dd></div>
-            <div className="up"><dt>Upload</dt><dd>{current.upload != null ? `${current.upload.toFixed(1)} Mbps` : "--"}</dd></div>
+            <div><dt>Ping</dt><dd>{ms(current.ping)}</dd></div>
+            <div><dt>Jitter</dt><dd>{ms(current.jitter, 1)}</dd></div>
+            <div className="down"><dt>Download</dt><dd>{mb(current.download)}</dd></div>
+            <div className="up"><dt>Upload</dt><dd>{mb(current.upload)}</dd></div>
           </dl>
+          <dl className="stats sub">
+            <div><dt>Latency while downloading</dt><dd>{ms(current.dlLatency)}</dd></div>
+            <div><dt>Latency while uploading</dt><dd>{ms(current.ulLatency)}</dd></div>
+          </dl>
+
+          <dl className="conn">
+            <div><dt>Provider</dt><dd>{target === "server" ? "This app’s server" : meta?.isp || "--"}</dd></div>
+            <div><dt>Your IP</dt><dd>{target === "server" ? "--" : meta?.ip || "--"}</dd></div>
+            <div><dt>Server</dt><dd>{target === "server" ? "Flask backend" : meta?.server ? `Cloudflare, ${meta.server}` : "--"}</dd></div>
+          </dl>
+          {error && <p className="error" role="alert">{error}</p>}
         </section>
 
-        <section className="well controls" aria-label="Test controls">
-          {error && <p className="error" role="alert">{error}</p>}
-          {running ? (
-            <button className="btn stop" onClick={stop}>Stop test</button>
-          ) : (
-            <button className="btn go" onClick={start}>{loop ? "Start loop test" : "Start test"}</button>
-          )}
+        <section className="well controls" aria-label="Test settings">
+          <h2>Settings</h2>
           <label className="field">
             <span>Measure</span>
             <select value={target} disabled={running} onChange={(e) => setTarget(e.target.value as Target)}>
@@ -230,7 +270,7 @@ export default function App() {
               <div className="legend"><span className="down">Download</span><span className="up">Upload</span></div>
             </div>
             {history.length === 0 ? (
-              <p className="empty">No results yet. Start a test to record one.</p>
+              <p className="empty">No results yet. Press Go to record one.</p>
             ) : (
               <div className="scroll">
                 <table>
@@ -238,8 +278,8 @@ export default function App() {
                   <tbody>
                     {history.map((r) => (
                       <tr key={r.id}>
-                        <td>{r.at}</td><td>{r.ping.toFixed(0)} ms</td><td>{r.jitter.toFixed(1)} ms</td>
-                        <td>{r.download.toFixed(1)} Mbps</td><td>{r.upload.toFixed(1)} Mbps</td>
+                        <td>{r.at}</td><td>{ms(r.ping)}</td><td>{ms(r.jitter, 1)}</td>
+                        <td>{mb(r.download)}</td><td>{mb(r.upload)}</td>
                       </tr>
                     ))}
                   </tbody>
