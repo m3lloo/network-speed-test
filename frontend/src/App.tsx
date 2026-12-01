@@ -144,7 +144,7 @@ export default function App() {
     <>
       <header className="bar">
         <div className="container bar-in">
-          <h1>Speed Test</h1>
+          <h1>Test my Net</h1>
           <p>Measures the connection between this device and the server running this app.</p>
         </div>
       </header>

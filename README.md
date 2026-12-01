@@ -1,4 +1,4 @@
-# Speed Test (Flask + React + TypeScript)
+# Test my Net (Flask + React + TypeScript)
 
 Measures ping, jitter, download and upload between the browser and the Flask server.
 Has a **loop mode**: repeat the test automatically with a pause between runs and an optional run limit.
